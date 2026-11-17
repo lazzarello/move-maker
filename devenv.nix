@@ -5,7 +5,7 @@
   env.GREET = "maka moves";
 
   # https://devenv.sh/packages/
-  packages = [ pkgs.git ];
+  packages = [ pkgs.git pkgs.pkg-config pkgs.openssl ];
 
   # https://devenv.sh/languages/
   languages.rust.enable = true;
