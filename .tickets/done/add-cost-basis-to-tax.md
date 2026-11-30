@@ -28,7 +28,8 @@ It can also be input as a list of values from many transactions.
   splits, or actual purchase lots. Replace it with actual allocated basis before
   using the result for tax decisions.
 - All monetary inputs are whole **USD cents**. The caller multiplies the mock
-  per-share amount (14,248 cents) by half the mock share count, not the full holding.
+  per-share amount (14,248 cents) by half the configured `shares` in
+  `settings.json` (rounded down), not the full holding.
   The calculation accepts `&[TOTAL_SOLD_BASIS_CENTS]` for a single constant or a
   slice of transaction cost amounts, each already allocated to shares in this
   sale. These are total amounts, not per-share prices or unsold portfolio basis.

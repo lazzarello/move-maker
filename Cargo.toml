@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 chrono = "0.4"
 fastrand = "2"
+signal-cli-jsonrpc-client = "0.1.1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "net"] }

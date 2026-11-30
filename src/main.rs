@@ -1,4 +1,6 @@
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, Timelike, Utc};
+mod signal;
+
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
@@ -6,35 +8,62 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TAX_PERCENT: i128 = 15; // long-term capital gains estimate
+const MOCK_BASIS_PER_SOLD_SHARE_CENTS: i64 = 14_248;
 
-// Run with `devenv shell -- cargo run --offline` (samples immediately at startup).
-// Poll every 1.5 hours, with opportunities at startup, +1.5h and +3h.
+// Samples immediately at startup; Signal is disabled unless --send-signal is supplied.
+// Poll every 1.5 hours (10 seconds with --debug), with three opportunities including startup.
 // Only actual times in [07:00, 16:00) fixed PST (UTC-08:00) are sampled.
 // Late starts may log fewer than three samples;
 // there is no catch-up or waiting for the next day's window.
 // Appends UTC RFC3339 timestamps and (per-share price, tax for max_shares),
 // both in USD cents, to prices.log in the current directory; flushes each line.
 fn main() -> io::Result<()> {
-    let deadline = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
-    if deadline_has_passed(Local::now().date_naive(), deadline) {
+    let options = signal::parse_args(std::env::args().skip(1))?;
+    if options.help {
+        println!(
+            "Usage: move-maker [--send-signal] [--debug]\nDefault: local polling only, no Signal connections.\n--send-signal  Send each recorded sample via loopback TCP JSON-RPC; requires settings.json.\n--debug        Poll at startup, +10s and +20s instead of +90m and +180m; PST window still applies.\n-h, --help     Show this help and exit."
+        );
         return Ok(());
     }
+    let deadline = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+    if deadline_has_passed(Local::now().date_naive(), deadline) {
+        println!("[poll] Deadline {deadline} has passed; exiting without polling or sending.");
+        return Ok(());
+    }
+    let interval = options.poll_interval();
+    println!(
+        "[poll] Three sample opportunities including startup; interval={} seconds.",
+        interval.as_secs()
+    );
     let security = "AVGO";
-    const SHARES: i32 = 100; // mock holdings
-    let max_shares = SHARES / 2;
+    let config = signal::Config::load(Path::new("settings.json"), options.send_signal)?;
+    let max_shares = config.shares / 2;
     // VMware November 2023 historical price: https://www.digrin.com/stocks/detail/VMW/price
     // shortcut: $142.48 per sold AVGO share is a mock, not a merger/split conversion;
     // replace with actual allocated basis before using this estimate for taxes.
-    const MOCK_BASIS_PER_SOLD_SHARE_CENTS: i64 = 14_248;
     let sold_cost_amounts_cents = [i64::from(max_shares) * MOCK_BASIS_PER_SOLD_SHARE_CENTS];
     // Alternatively list transaction cost amounts allocated ONLY to these sold shares.
+    let signal = if let Some((sender, recipient)) = config.phones {
+        let client = signal::connect("127.0.0.1:7583", &sender, Duration::from_secs(5))
+            .inspect_err(|error| println!("[signal] ERROR: {error}"))?;
+        Some((client, recipient))
+    } else {
+        println!("[signal] Disabled: local polling only; use --send-signal to enable sending.");
+        None
+    };
     poll_prices(
         Path::new("prices.log"),
         security,
         max_shares,
         &sold_cost_amounts_cents,
-        Duration::from_secs(90 * 60),
+        interval,
         Utc::now,
+        |value, basis, tax| match &signal {
+            Some((signal, recipient)) => signal
+                .send(recipient, signal::message(value, basis, tax))
+                .inspect_err(|error| println!("[signal] ERROR: {error}")),
+            None => Ok(()),
+        },
     )
 }
 
@@ -56,6 +85,7 @@ fn poll_prices(
     sold_cost_amounts_cents: &[i64],
     interval: Duration,
     mut now: impl FnMut() -> DateTime<Utc>,
+    mut record: impl FnMut(i128, i128, i128) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut log = OpenOptions::new()
         .create(true)
@@ -68,9 +98,19 @@ fn poll_prices(
     let start = Instant::now();
     for opportunity in 0..=2 {
         // Anchor waits to the start so logging time does not extend the run.
-        thread::sleep((interval * opportunity).saturating_sub(start.elapsed()));
+        let wait = (interval * opportunity).saturating_sub(start.elapsed());
+        if !wait.is_zero() {
+            println!(
+                "[poll] Waiting {:.1} seconds for sample {} of 3.",
+                wait.as_secs_f64(),
+                opportunity + 1
+            );
+        }
+        thread::sleep(wait);
         let timestamp = now();
+        println!("[poll] Sample {} of 3 at {timestamp}.", opportunity + 1);
         if !in_polling_window(timestamp) {
+            println!("[poll] Skipped: outside 07:00–16:00 fixed PST (UTC-08:00); no message sent.");
             continue;
         }
         let (timestamp, price_cents) = mock_price(security, timestamp);
@@ -92,7 +132,9 @@ fn poll_prices(
             "{}",
             sale_summary(sale_value_cents, sold_basis_cents, tax_owed_cents)
         );
+        record(sale_value_cents, sold_basis_cents, tax_owed_cents)?;
     }
+    println!("[poll] Completed all three sample opportunities.");
     Ok(())
 }
 
@@ -228,6 +270,7 @@ mod tests {
                 timestamps.push(timestamp);
                 timestamp
             },
+            |_, _, _| Ok(()),
         )
         .unwrap();
         let elapsed = start.elapsed();
@@ -285,16 +328,24 @@ mod tests {
         let log = TempLog::new();
         fs::write(&log.0, "existing history\n").unwrap();
         let mut calls = 0;
-        poll_prices(&log.0, "AVGO", 1500, &[], Duration::ZERO, || {
-            calls += 1;
-            if calls == 1 {
-                "2026-01-01T23:59:59Z"
-            } else {
-                "2026-01-02T00:00:00Z"
-            }
-            .parse()
-            .unwrap()
-        })
+        poll_prices(
+            &log.0,
+            "AVGO",
+            1500,
+            &[],
+            Duration::ZERO,
+            || {
+                calls += 1;
+                if calls == 1 {
+                    "2026-01-01T23:59:59Z"
+                } else {
+                    "2026-01-02T00:00:00Z"
+                }
+                .parse()
+                .unwrap()
+            },
+            |_, _, _| Ok(()),
+        )
         .unwrap();
         assert_eq!(calls, 3);
         let contents = fs::read_to_string(&log.0).unwrap();
@@ -302,9 +353,15 @@ mod tests {
             contents.starts_with("existing history\n2026-01-01T23:59:59+00:00 (price_usd_cents=")
         );
         assert_eq!(contents.lines().count(), 2);
-        poll_prices(&log.0, "AVGO", 1500, &[], Duration::ZERO, || {
-            "2026-01-02T01:00:00Z".parse().unwrap()
-        })
+        poll_prices(
+            &log.0,
+            "AVGO",
+            1500,
+            &[],
+            Duration::ZERO,
+            || "2026-01-02T01:00:00Z".parse().unwrap(),
+            |_, _, _| Ok(()),
+        )
         .unwrap();
         assert_eq!(fs::read_to_string(&log.0).unwrap(), contents);
     }
@@ -319,7 +376,8 @@ mod tests {
                 1500,
                 &[],
                 Duration::ZERO,
-                || { panic!("must not poll after failing to open the log") }
+                || { panic!("must not poll after failing to open the log") },
+                |_, _, _| panic!("must not send after a log I/O error")
             )
             .is_err()
         );
@@ -335,10 +393,37 @@ mod tests {
                 1500,
                 &[],
                 Duration::ZERO,
-                || { "2026-01-01T17:00:00Z".parse().unwrap() }
+                || { "2026-01-01T17:00:00Z".parse().unwrap() },
+                |_, _, _| panic!("must not send after a log I/O error")
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn polling_stops_on_send_error_without_retry_or_later_samples() {
+        let log = TempLog::new();
+        let mut samples = 0;
+        let mut sends = 0;
+        let error = poll_prices(
+            &log.0,
+            "AVGO",
+            50,
+            &[],
+            Duration::ZERO,
+            || {
+                samples += 1;
+                "2026-01-01T17:00:00Z".parse().unwrap()
+            },
+            |_, _, _| {
+                sends += 1;
+                assert_eq!(fs::read_to_string(&log.0).unwrap().lines().count(), 1);
+                Err(std::io::Error::other("send rejected"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "send rejected");
+        assert_eq!((samples, sends), (1, 1));
     }
 
     #[test]
