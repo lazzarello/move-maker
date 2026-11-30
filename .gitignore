@@ -22,3 +22,5 @@ devenv.local.yaml
 #/target
 
 /prices.log
+/signal.local.json
+/settings.json
