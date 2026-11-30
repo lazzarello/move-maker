@@ -279,8 +279,8 @@ pub async fn authenticate() -> Result<Authentication> {
         },
         || {
             Ok((
-                crate::prompt("Production E-Trade API key: ")?,
-                crate::prompt("Production E-Trade API secret (hidden): ")?,
+                crate::quote::prompt("Production E-Trade API key: ")?,
+                crate::quote::prompt("Production E-Trade API secret (hidden): ")?,
             ))
         },
     )?;
