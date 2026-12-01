@@ -7,7 +7,7 @@ let
   readSignalSender = ''${pkgs.jq}/bin/jq -ers 'select(length == 1) | .[0].sender | strings | select(test("\\A\\+[1-9][0-9]{1,14}\\z"))' "$DEVENV_ROOT/settings.json"'';
 in
 {
-  packages = [ pkgs.git signalPkgs.signal-cli ];
+  packages = [ pkgs.git pkgs.pkg-config pkgs.openssl signalPkgs.signal-cli ];
   languages.rust.enable = true;
 
   processes.signal-cli.exec = ''

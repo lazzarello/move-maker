@@ -6,12 +6,18 @@ use tokio::runtime::Runtime;
 pub struct Options {
     pub send_signal: bool,
     pub debug: bool,
+    pub etrade: bool,
+    pub etrade_debug: bool,
     pub help: bool,
 }
 
 impl Options {
     pub fn poll_interval(&self) -> Duration {
-        Duration::from_secs(if self.debug { 10 } else { 90 * 60 })
+        if self.debug {
+            Duration::from_secs(10)
+        } else {
+            crate::POLL_INTERVAL
+        }
     }
 }
 
@@ -21,6 +27,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Options>
         match arg.as_str() {
             "--send-signal" if !option.send_signal => option.send_signal = true,
             "--debug" if !option.debug => option.debug = true,
+            "--etrade" if !option.etrade => option.etrade = true,
+            "--etrade-debug" if !option.etrade_debug => option.etrade_debug = true,
             "-h" | "--help" => option.help = true,
             _ => {
                 return Err(io::Error::new(
@@ -29,6 +37,15 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> io::Result<Options>
                 ));
             }
         }
+    }
+    if !option.help
+        && (option.etrade || option.etrade_debug)
+        && (option.debug || (option.etrade && option.etrade_debug))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Choose only one polling mode: --debug, --etrade, or --etrade-debug",
+        ));
     }
     Ok(option)
 }
@@ -100,14 +117,40 @@ impl Config {
     }
 }
 
-pub fn message(value: i128, basis: i128, tax: i128) -> String {
+pub fn message(value: i128, basis: i128, tax: i128, live_price: Option<i64>) -> String {
+    let (prefix, note) = match live_price {
+        Some(price) => (
+            format!(
+                "AVGO live price: {}; ",
+                super::format_cents(i128::from(price))
+            ),
+            " (mock cost basis)",
+        ),
+        None => ("[DEBUG] AVGO ".to_owned(), ""),
+    };
     format!(
-        // TODO: remove "[DEBUG] " when run with e-trade API on schedule
-        "[DEBUG] AVGO profit: {}, sale: {}, tax: {}",
+        "{prefix}profit: {}, sale: {}, tax: {}{note}",
         super::format_cents(value - basis - tax),
         super::format_cents(value),
         super::format_cents(tax)
     )
+}
+
+pub fn delivery(phones: Option<(String, String)>) -> io::Result<impl Fn(String) -> io::Result<()>> {
+    let signal = if let Some((sender, recipient)) = phones {
+        let client = connect("127.0.0.1:7583", &sender, Duration::from_secs(5))
+            .inspect_err(|error| println!("[signal] ERROR: {error}"))?;
+        Some((client, recipient))
+    } else {
+        println!("[signal] Disabled: use --send-signal to enable sending.");
+        None
+    };
+    Ok(move |message| match &signal {
+        Some((signal, recipient)) => signal
+            .send(recipient, message)
+            .inspect_err(|error| println!("[signal] ERROR: {error}")),
+        None => Ok(()),
+    })
 }
 
 pub struct Signal<C> {
@@ -339,7 +382,8 @@ mod tests {
                 Options {
                     send_signal,
                     debug,
-                    help
+                    help,
+                    ..Options::default()
                 }
             );
             assert_eq!(
@@ -357,6 +401,27 @@ mod tests {
             vec!["--debug", "--bad"],
         ] {
             assert!(parse_args(args.into_iter().map(str::to_owned)).is_err());
+        }
+    }
+
+    #[test]
+    fn etrade_modes_allow_signal_but_not_other_polling_modes() {
+        let parse = |args: &[&str]| parse_args(args.iter().map(|arg| (*arg).to_owned()));
+        for mode in ["--etrade", "--etrade-debug"] {
+            assert_eq!(
+                parse(&[mode]).unwrap(),
+                Options {
+                    etrade: mode == "--etrade",
+                    etrade_debug: mode == "--etrade-debug",
+                    ..Options::default()
+                }
+            );
+            assert!(parse(&[mode, "--help"]).unwrap().help);
+            assert!(parse(&[mode, "--send-signal"]).unwrap().send_signal);
+            assert!(parse(&["--send-signal", mode]).unwrap().send_signal);
+            for flag in ["--debug", "--etrade", "--etrade-debug"] {
+                assert!(parse(&[flag, mode]).is_err());
+            }
         }
     }
 
@@ -395,19 +460,19 @@ mod tests {
     #[test]
     fn messages_include_after_basis_after_tax_profit_and_signed_dollars() {
         assert_eq!(
-            message(200, 0, 100),
+            message(200, 0, 100, None),
             "[DEBUG] AVGO profit: $1.00, sale: $2.00, tax: $1.00"
         );
         assert_eq!(
-            message(1500, 500, 150),
+            message(1500, 500, 150, None),
             "[DEBUG] AVGO profit: $8.50, sale: $15.00, tax: $1.50"
         );
         assert_eq!(
-            message(100, 101, 0),
+            message(100, 101, 0, None),
             "[DEBUG] AVGO profit: -$0.01, sale: $1.00, tax: $0.00"
         );
         assert_eq!(
-            message(0, 0, 0),
+            message(0, 0, 0, None),
             "[DEBUG] AVGO profit: $0.00, sale: $0.00, tax: $0.00"
         );
     }
@@ -427,7 +492,7 @@ mod tests {
         let basis = i64::from(max_shares) * 14_248;
         let (sender, recipient) = config.phones.unwrap();
         let signal = connect(&endpoint, &sender, WAIT).unwrap();
-        let send = |value, basis, tax| signal.send(&recipient, message(value, basis, tax));
+        let send = |value, basis, tax| signal.send(&recipient, message(value, basis, tax, None));
         let path = std::env::temp_dir().join(format!(
             "move-maker-signal-{}-{}",
             std::process::id(),
@@ -500,13 +565,29 @@ mod tests {
             assert_eq!(request["params"]["recipients"], json!([RECIPIENT]));
             assert_eq!(
                 request["params"]["message"],
-                message(value, i128::from(basis), tax)
+                message(value, i128::from(basis), tax, None)
             );
             assert_eq!(request["params"]["attachments"], json!([]));
             assert_eq!(request["params"]["groupIds"], json!([]));
             assert_eq!(request["params"]["noteToSelf"], false);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn live_poll_runtime_can_send_over_signal() {
+        let (endpoint, server) = fake(vec![devices(), accepted()]);
+        let signal = connect(&endpoint, SENDER, WAIT).unwrap();
+        let message = message(69_136, 28_496, 6_096, Some(34_568));
+        Runtime::new().unwrap().block_on(async {
+            tokio::task::block_in_place(|| signal.send(RECIPIENT, message.clone())).unwrap();
+        });
+        drop(signal);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["method"], "send");
+        assert_eq!(requests[1]["params"]["recipients"], json!([RECIPIENT]));
+        assert_eq!(requests[1]["params"]["message"], message);
     }
 
     #[test]
@@ -551,7 +632,7 @@ mod tests {
             let (endpoint, server) = fake(vec![devices(), reply]);
             let mut signal = connect(&endpoint, SENDER, WAIT).unwrap();
             signal.wait = Duration::from_millis(50);
-            let error = signal.send(RECIPIENT, message(0, 0, 0)).unwrap_err();
+            let error = signal.send(RECIPIENT, message(0, 0, 0, None)).unwrap_err();
             assert!(!error.to_string().is_empty());
             drop(signal);
             assert_eq!(server.join().unwrap().len(), 2);
