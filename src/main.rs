@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const TAX_PERCENT: i128 = 15; // long-term capital gains estimate
 const MOCK_BASIS_PER_SOLD_SHARE_CENTS: i64 = 14_248;
+const POLL_INTERVAL: Duration = Duration::from_secs(90 * 60);
 
 // Samples immediately at startup; Signal is disabled unless --send-signal is supplied.
 // Poll every 1.5 hours (10 seconds with --debug), with three opportunities including startup.
@@ -23,14 +24,14 @@ fn main() -> anyhow::Result<()> {
     let options = signal::parse_args(std::env::args().skip(1))?;
     if options.help {
         println!(
-            "Usage: move-maker [--send-signal] [--debug] | --etrade\nDefault: mock polling only, no Signal connections.\n--send-signal  Send each recorded sample via loopback TCP JSON-RPC; requires settings.json.\n--debug        Poll at startup, +10s and +20s instead of +90m and +180m; PST window still applies.\n--etrade       Print one live AVGO quote and sale estimate; no polling or Signal.\n-h, --help     Show this help and exit."
+            "Usage: move-maker [--send-signal] [--debug | --etrade | --etrade-debug]\nDefault: mock polling only, no Signal connections.\n--send-signal   Send each eligible mock or live sample to the recipient in settings.json.\n--debug         Poll mock prices at startup, +10s and +20s; PST window still applies.\n--etrade        Poll live AVGO every 90 minutes during today's Nasdaq session.\n--etrade-debug  Poll live AVGO up to three times, 10s apart, only if Nasdaq is open.\n-h, --help      Show this help and exit."
         );
         return Ok(());
     }
     let settings_path = Path::new("settings.json");
-    if options.etrade {
-        let config = signal::Config::load(settings_path, false)?;
-        return quote::run(config.shares / 2);
+    if options.etrade || options.etrade_debug {
+        let config = signal::Config::load(settings_path, options.send_signal)?;
+        return quote::run(config, options.etrade_debug);
     }
     let deadline = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
     if deadline_has_passed(Local::now().date_naive(), deadline) {
@@ -50,14 +51,7 @@ fn main() -> anyhow::Result<()> {
     // replace with actual allocated basis before using this estimate for taxes.
     let sold_cost_amounts_cents = [i64::from(max_shares) * MOCK_BASIS_PER_SOLD_SHARE_CENTS];
     // Alternatively list transaction cost amounts allocated ONLY to these sold shares.
-    let signal = if let Some((sender, recipient)) = config.phones {
-        let client = signal::connect("127.0.0.1:7583", &sender, Duration::from_secs(5))
-            .inspect_err(|error| println!("[signal] ERROR: {error}"))?;
-        Some((client, recipient))
-    } else {
-        println!("[signal] Disabled: local polling only; use --send-signal to enable sending.");
-        None
-    };
+    let send = signal::delivery(config.phones)?;
     poll_prices(
         Path::new("prices.log"),
         security,
@@ -65,12 +59,7 @@ fn main() -> anyhow::Result<()> {
         &sold_cost_amounts_cents,
         interval,
         Utc::now,
-        |value, basis, tax| match &signal {
-            Some((signal, recipient)) => signal
-                .send(recipient, signal::message(value, basis, tax))
-                .inspect_err(|error| println!("[signal] ERROR: {error}")),
-            None => Ok(()),
-        },
+        |value, basis, tax| send(signal::message(value, basis, tax, None)),
     )?;
     Ok(())
 }

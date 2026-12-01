@@ -54,7 +54,7 @@ RPC is labelled **server accepted**, not delivered or read; confirm receipt
 separately in Signal.
 
 This sends to the configured `recipient` using the configured `sender`.
-Each eligible, successfully appended/flushed sample gets one send attempt:
+In mock mode, each eligible, successfully appended/flushed sample gets one send attempt:
 `[DEBUG] AVGO profit: $..., sale: $..., tax: $...` (losses use `-$...`).
 The prefix marks mock data, regardless of the polling interval. Skipped samples
 never send. The local deadline guard remains in effect.
@@ -98,25 +98,61 @@ are accepted. No retries: a timeout/disconnect may mean the server accepted a
 message but the result was lost. A logged sample is not evidence of acceptance;
 server acceptance is not evidence of human receipt.
 
-## Live E-Trade quote (desktop spike)
+## Live E-Trade polling (desktop prototype)
 
 ```sh
 devenv --option enterShell:string "" shell -- cargo run --locked -- --etrade
 ```
 
-`--etrade` fetches one production AVGO equity quote and prints the sale estimate
-using the same share settings and mock cost basis as local polling. Only the
-price is live. It does not poll, write `prices.log`, send Signal messages, or
-place orders. It cannot be combined with `--debug` or `--send-signal`.
+`--etrade` fetches a production AVGO equity quote at startup if Nasdaq is
+open, or waits for today's open if started early. It starts a poll every 90
+minutes, stopping when no further poll fits before the close. It exits
+without authenticating on weekends, holidays, or after close;
+it does not wait for the next trading day.
+
+Regular hours are 9:30 a.m.–4:00 p.m. US Eastern (including daylight saving).
+Scheduled holidays and 1:00 p.m. early closes follow the published Nasdaq
+[2026](https://www.nasdaqtrader.com/trader.aspx?id=Calendar) and
+[2027](https://www.nasdaq.com/docs/2027-trading-calendar) calendars. Update the
+calendar before 2028; unscheduled closures and halts aren't predicted.
+
+Each quote prints a sale estimate using the same share settings and mock cost
+basis as local polling. Only the price is live. The live modes do not write
+`prices.log` or place orders. To send validated live quotes over Signal, add
+`--send-signal` to either `--etrade` or `--etrade-debug`. Each valid quote gets
+one send attempt; the message labels the price as live and the cost basis as mock.
+
+To check live authentication and token reuse without waiting 90 minutes:
+
+```sh
+devenv --option enterShell:string "" shell -- cargo run --locked -- --etrade-debug
+```
+
+`--etrade-debug` uses the same production quote and keychain path as `--etrade`.
+It starts immediately if Nasdaq is open and takes up to three quotes, waiting
+10 seconds after each successful quote before the next one. It exits without
+waiting if the market is closed, and stops at the first error or before any
+poll that would fall at or after close. Rerun it to check that the cached token
+also works across process restarts. `--debug` stays mock-only; choose just one
+polling mode per run.
+
+**Only when ready to send up to three real Signal messages**, run this from an
+interactive devenv shell while Nasdaq is open, with the Signal daemon running
+and the recipient set in `settings.json`:
+
+```sh
+cargo run --locked -- --etrade-debug --send-signal
+```
 
 On first use, enter your production API key and secret at the hidden prompts.
 Credential priority is **saved OS keychain → paired `ETRADE_API_KEY` and
 `ETRADE_API_SECRET` environment variables → hidden prompts**. Partial, empty
 or invalid environment credentials fail safely. Keep credentials out of shell
-history, project files and logs. Open the displayed official authorization URL,
-approve access in your browser, then enter the verifier at the hidden prompt.
-Do not share the authorization URL. This is OAuth 1.0 with an out-of-band
-verifier, not OAuth2 device-code polling.
+history, project files and logs. The app tries to open the official E-Trade
+approval page in your default browser (`xdg-open` on Linux, `open` on macOS).
+If it doesn't open, use the URL printed in the terminal. Approve access, then
+enter the verifier at the hidden prompt. Do not share the authorization URL.
+This is OAuth 1.0 with an out-of-band verifier, not OAuth2 device-code polling.
 
 The prototype stores credentials and access tokens in the OS keychain. On
 Linux this requires a running desktop Secret Service and an unlocked login
@@ -128,9 +164,10 @@ production-etrade-session@move-maker`).
 A usable saved token avoids further prompts. Tokens expire at [midnight US
 Eastern](https://apisb.etrade.com/docs/api/authorization/get_access_token.html)
 on their authorization date (accounting for daylight saving), or after two
-idle hours. Successful requests update last use without extending midnight
-expiry. After expiry, inactivity or a backward clock change, browser approval
-is required again, but the saved API credentials are retained.
+idle hours. Successful 90-minute polls keep the token active while the market
+is open. They don't keep it active overnight or extend the midnight expiry.
+After expiry, inactivity or a backward clock change, browser approval is
+required again, but the saved API credentials are retained.
 
 The account needs realtime market-data entitlement. Only `REALTIME` AVGO equity
 responses with a valid last-trade price are used; delayed, extended-hours,
@@ -140,9 +177,10 @@ are redacted, including unexpected panics in the E-Trade transport.
 
 The user verified live authentication and quote retrieval during the spike.
 Live cross-run token reuse, environment bootstrap and OS keychain behavior
-still need separate verification. Offline tests use an in-memory store and
-synthetic quotes. The [spike ticket](.tickets/implement-api-for-etrade.md)
-records the follow-up server design: a dedicated secret manager with a
+still need separate verification, as does a full live polling session. Offline
+tests use an in-memory store, synthetic quotes and a simulated market clock.
+The [spike ticket](.tickets/implement-api-for-etrade.md) records the follow-up
+server design: a dedicated secret manager with a
 least-privilege workload identity and an operator session handoff. It is not
 implemented, and a secret manager does not remove browser approval or token
 expiry.
